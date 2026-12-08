@@ -2,12 +2,19 @@
  * Generative ambient hum, synthesised with the Web Audio API.
  * No audio files: a detuned drone on A, a filtered noise bed, a generated
  * reverb tail and sparse pentatonic notes that drift in and out.
+ *
+ * It also reacts to the particles (see `setMotion`): transitions make the air
+ * rush and the drone sag in pitch, the black hole adds a sub rumble, and
+ * stirring the particles with the cursor adds a glassy shimmer and sparkles.
+ * Every layer eases back to the resting hum when the particles settle.
  */
 
 const ROOT = 55; // A1
 const NOTES = [220, 261.63, 293.66, 329.63, 392, 440, 523.25]; // A minor pentatonic
 
-type Voice = { osc: OscillatorNode; lfo: OscillatorNode };
+type Voice = { osc: OscillatorNode; lfo: OscillatorNode; detune: number; spread: number };
+
+export type Motion = { transition: number; vortex: number; hole: number; stir: number };
 
 export class Hum {
   private ctx: AudioContext | null = null;
@@ -19,7 +26,20 @@ export class Hum {
   private voices: Voice[] = [];
   private noteTimer: number | null = null;
   private suspendTimer: number | null = null;
+  // reactive layers
+  private band: BiquadFilterNode | null = null;
+  private bedGain: GainNode | null = null;
+  private shimmer: BiquadFilterNode | null = null;
+  private shimmerGain: GainNode | null = null;
+  private rumbleGain: GainNode | null = null;
+  private depth = 0;
+  private lastSparkle = 0;
   playing = false;
+
+  /** True once the browser actually lets audio play. */
+  get running() {
+    return this.ctx?.state === "running";
+  }
 
   private build() {
     const Ctx =
@@ -83,7 +103,7 @@ export class Hum {
       [3, "sine", 0.05, 4, 0.09],
       [4, "sine", 0.03, -3, 0.061],
     ];
-    for (const [ratio, type, level, detune, rate] of partials) {
+    partials.forEach(([ratio, type, level, detune, rate], i) => {
       const osc = ctx.createOscillator();
       osc.type = type;
       osc.frequency.value = ROOT * ratio;
@@ -98,10 +118,11 @@ export class Hum {
       osc.connect(gain).connect(filter);
       osc.start();
       lfo.start();
-      this.voices.push({ osc, lfo });
-    }
+      // alternate voices spread apart in opposite directions when things move
+      this.voices.push({ osc, lfo, detune, spread: i % 2 === 0 ? 1 : -1 });
+    });
 
-    // Noise bed: brown-ish noise, band-passed so it reads as room air.
+    // Noise: brown-ish, shared by the air bed and the shimmer.
     const noiseBuffer = ctx.createBuffer(1, ctx.sampleRate * 3, ctx.sampleRate);
     const noise = noiseBuffer.getChannelData(0);
     let last = 0;
@@ -109,6 +130,11 @@ export class Hum {
       last = (last + 0.02 * (Math.random() * 2 - 1)) / 1.02;
       noise[i] = last * 3.5;
     }
+    const whiteBuffer = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+    const white = whiteBuffer.getChannelData(0);
+    for (let i = 0; i < white.length; i++) white[i] = Math.random() * 2 - 1;
+
+    // Air bed: band-passed so it reads as room air; opens into a rush in transit.
     const bed = ctx.createBufferSource();
     bed.buffer = noiseBuffer;
     bed.loop = true;
@@ -119,7 +145,50 @@ export class Hum {
     const bedGain = ctx.createGain();
     bedGain.gain.value = 0.09;
     bed.connect(band).connect(bedGain).connect(master);
+    bedGain.connect(wet);
     bed.start();
+    this.band = band;
+    this.bedGain = bedGain;
+
+    // Shimmer: thin high band of white noise, silent until the cursor stirs.
+    const sh = ctx.createBufferSource();
+    sh.buffer = whiteBuffer;
+    sh.loop = true;
+    const shimmer = ctx.createBiquadFilter();
+    shimmer.type = "bandpass";
+    shimmer.frequency.value = 4200;
+    shimmer.Q.value = 6;
+    const shimmerGain = ctx.createGain();
+    shimmerGain.gain.value = 0;
+    sh.connect(shimmer).connect(shimmerGain);
+    shimmerGain.connect(wet);
+    shimmerGain.connect(master);
+    sh.start();
+    this.shimmer = shimmer;
+    this.shimmerGain = shimmerGain;
+
+    // Rumble: two close sub sines that beat slowly, for the black hole.
+    const rumbleGain = ctx.createGain();
+    rumbleGain.gain.value = 0;
+    const rumbleLp = ctx.createBiquadFilter();
+    rumbleLp.type = "lowpass";
+    rumbleLp.frequency.value = 120;
+    for (const f of [36.7, 38.2]) {
+      const o = ctx.createOscillator();
+      o.type = "sine";
+      o.frequency.value = f;
+      o.connect(rumbleLp);
+      o.start();
+    }
+    const growl = ctx.createOscillator();
+    growl.type = "sawtooth";
+    growl.frequency.value = 27.5;
+    const growlGain = ctx.createGain();
+    growlGain.gain.value = 0.25;
+    growl.connect(growlGain).connect(rumbleLp);
+    growl.start();
+    rumbleLp.connect(rumbleGain).connect(master);
+    this.rumbleGain = rumbleGain;
   }
 
   private scheduleNote = () => {
@@ -173,14 +242,67 @@ export class Hum {
     }, 900);
   }
 
-  /** Opens the filter as the page scrolls: 0 at the top, 1 at the bottom. */
+  /** How far down the page we are: 0 at the top, 1 at the bottom. */
   setDepth(progress: number) {
-    if (!this.ctx || !this.filter || !this.playing) return;
-    this.filter.frequency.setTargetAtTime(
-      380 + progress * 520,
-      this.ctx.currentTime,
-      0.6,
-    );
+    this.depth = progress;
+  }
+
+  /**
+   * Follow the particles. Call every frame; with all values at 0 the sound
+   * glides back to the resting hum.
+   */
+  setMotion(m: Motion) {
+    const ctx = this.ctx;
+    if (!ctx || !this.playing || !this.filter || !this.band || !this.bedGain || !this.shimmer || !this.shimmerGain || !this.rumbleGain) return;
+    const t = ctx.currentTime;
+    const glide = (p: AudioParam, v: number, tc = 0.18) => p.setTargetAtTime(v, t, tc);
+    const { transition: tr, vortex: vx, hole, stir } = m;
+
+    // drone: opens up with depth, transitions and stirring
+    glide(this.filter.frequency, 380 + this.depth * 520 + tr * 900 + stir * 320, 0.3);
+    glide(this.filter.Q, 0.7 + tr * 3.5 + vx * 2, 0.3);
+
+    // voices sag in pitch into the hole and smear apart while in transit
+    for (const v of this.voices) {
+      glide(v.osc.detune, v.detune - vx * 220 + v.spread * (tr * 18 + stir * 6), 0.35);
+    }
+
+    // air rushes past during a transition, whistles near the hole
+    glide(this.band.frequency, 480 + tr * 1700 + vx * 900 + stir * 500, 0.25);
+    glide(this.band.Q, 0.4 + tr * 2.2 + vx * 3, 0.25);
+    glide(this.bedGain.gain, 0.09 + tr * 0.24 + stir * 0.07, 0.2);
+
+    // glassy shimmer follows the cursor through the particles
+    glide(this.shimmer.frequency, 3200 + stir * 3600 + tr * 1200, 0.12);
+    glide(this.shimmerGain.gain, stir * 0.05 + tr * 0.012, stir > 0.05 ? 0.06 : 0.35);
+
+    // black hole: sub rumble, a quieter one while parked at contact
+    glide(this.rumbleGain.gain, Math.max(vx * 0.55, hole * 0.22), 0.4);
+
+    // sparkles: tiny high notes while particles are being stirred
+    const now = performance.now();
+    if (stir > 0.12 && now - this.lastSparkle > 70 && Math.random() < stir * 0.35) {
+      this.lastSparkle = now;
+      this.sparkle(0.4 + stir * 0.6);
+    }
+  }
+
+  private sparkle(level: number) {
+    if (!this.ctx || !this.wet) return;
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    osc.type = "sine";
+    osc.frequency.value = NOTES[Math.floor(Math.random() * NOTES.length)] * (Math.random() < 0.5 ? 4 : 8);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0, now);
+    gain.gain.linearRampToValueAtTime(0.012 * level, now + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.5);
+    const pan = ctx.createStereoPanner();
+    pan.pan.value = Math.random() * 1.6 - 0.8;
+    osc.connect(gain).connect(pan).connect(this.wet);
+    osc.start(now);
+    osc.stop(now + 0.55);
   }
 
   /** A short, quiet tick for hover feedback. */
